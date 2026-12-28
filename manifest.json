@@ -1,0 +1,16 @@
+{
+  "manifest_version": 3,
+  "name": "超星自习室助手",
+  "version": "1.2.0",
+  "description": "使用当前 Chrome 登录状态，在超星官网预约自习室座位。支持自定义时段、开抢前预检、定时逐段提交和手动重试。验证码由你完成。",
+  "minimum_chrome_version": "102",
+  "permissions": ["alarms", "storage", "scripting", "notifications", "windows"],
+  "host_permissions": ["https://office.chaoxing.com/*"],
+  "background": {"service_worker": "background.js"},
+  "action": {"default_popup": "popup.html", "default_title": "自习室助手"},
+  "icons": {"128": "icon.png"},
+  "content_scripts": [{
+    "matches": ["https://office.chaoxing.com/front/third/apps/seatengine/select*"],
+    "js": ["bridge.js"], "run_at": "document_start"
+  }]
+}
