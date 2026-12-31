@@ -62,12 +62,9 @@ globalThis.Seat = {
   // 用 UTC 日期加一天，避免本地时区和夏令时影响跨日计算。
   next(day) { return new Date(Date.parse(`${day}T00:00:00Z`)+86400000).toISOString().slice(0,10); },
   bookingDay(runDay=this.day()) { return this.next(runDay); },
-  runNowDateError(day,now=Date.now()) {
-    const today=this.day(now);
-    if(!day||day<today)return '预约日期已过，请重新保存计划';
-    if(day===today)return '';
-    if(day===this.bookingDay(today)&&now>=this.at(today,'19:00'))return '';
-    return `预约日期 ${day} 尚未开放`;
+  // 北京时间 19:00 切换可预约日期，午夜保持不变。
+  reservationDay(now=Date.now()) {
+    return this.day(now+5*3600000);
   },
   // 在固定入口上只替换 day 参数，让官网页面自行加载对应日期。
   url(day) { const u=new URL(this.base); u.searchParams.set('day',day); return u.href; },

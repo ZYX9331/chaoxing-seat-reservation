@@ -1,7 +1,21 @@
 'use strict';
 const $=id=>document.getElementById(id);
-let slotsValid=false,saving=false,runStarting=false;
-const syncArm=()=>{$('arm').disabled=!slotsValid||saving;};
+let slotsValid=false,saving=false,runStarting=false,running=false;
+function syncArm(){
+  $('arm').disabled=!slotsValid||saving;
+  $('run-now').disabled=!slotsValid||running||runStarting;
+}
+function updateDates(){
+  const now=Date.now();
+  $('date').textContent=`定时预约日期：${Seat.bookingDay(Seat.day(now))}（北京时间）`;
+  $('run-now').textContent=`再抢一次 · ${Seat.reservationDay(now)}`;
+}
+function scheduleDates(){
+  updateDates();
+  const now=Date.now(),today=Seat.day(now),open=Seat.at(today,'19:00');
+  const next=now<open?open:Seat.at(Seat.next(today),'00:00');
+  setTimeout(scheduleDates,next-now);
+}
 // 统一消息发送：后台返回 {ok,data}，失败时把错误抛给调用方，由 act 统一展示。
 async function send(type,extra={}) {
   const response=await chrome.runtime.sendMessage({type,...extra});
@@ -12,15 +26,11 @@ async function send(type,extra={}) {
 async function refresh() {
   const data=await send('state');
   $('daily').checked=!!data.daily;
-  const today=Seat.day(), target=Seat.bookingDay(today);
-  $('date').textContent=`预约日期：${target}（北京时间）`;
   const p=data.plan;
   const jobs=p?.jobs??[];
   const finished=j=>['success','failed','unknown','cancelled'].includes(j.status);
-  const running=jobs.some(j=>!finished(j)&&!['queued','prepared','retry_queued'].includes(j.status));
-  const runButton=$('run-now');
-  runButton.disabled=runStarting||!jobs.length||running;
-  runButton.textContent=p?.day?`再抢一次 · ${p.day}`:'再抢一次';
+  running=jobs.some(j=>!finished(j)&&!['queued','prepared','retry_queued'].includes(j.status));
+  syncArm();
   const savedMinutes=data.preflightMinutes??p?.preflightMinutes??Seat.preflightMinutes;
   showPreflight(!!$('preflight').value&&Number($('preflight').value)!==savedMinutes);
   // 显示本轮结果，状态仅用于记录。
@@ -167,6 +177,7 @@ const showPreflight=changed=>{
   $('daily-label').textContent=`每天 ${time} 弹窗提醒（当天仍需保存预约设置）`;
 };
 const initialize=(async()=>{
+  scheduleDates();
   await Seat.loadConfig();
   // 预检提前量：用户设置优先，否则用 config.json 的 preflightMinutes（默认2分钟）。
   const chosen=await Seat.preflightSetting();
@@ -203,14 +214,14 @@ $('arm').onclick=act(async()=>{
     $('save-status').textContent=armed?'已保存，本次预约已安排。':'设置已保存，可用于下次预约。';
   }finally{saving=false;syncArm();}
 });
-// 手动走定时预约的预检和派发流程。
+// 即时预约直接使用面板当前选择。
 $('run-now').onclick=act(async()=>{
   runStarting=true;$('run-now').disabled=true;
   try{
-    const result=await send('run-now');
+    const result=await send('run-now',{slots});
     if(result?.ok)$('save-status').textContent='已开始本轮预约。';
     else if(result?.reason)$('error').textContent=result.reason;
-  }finally{runStarting=false;}
+  }finally{runStarting=false;syncArm();}
 });
 // 取消尚未提交的生产任务：后台标记 cancelled 并清除 fire 闹钟。
 $('cancel').onclick=act(()=>send('cancel'));

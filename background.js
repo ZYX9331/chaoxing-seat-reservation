@@ -55,7 +55,7 @@ function remember(s,p,j,status){
 }
 // 重建 check 闹钟：取所有仍在等待的时段里最近的 deadline，没有则直接清掉闹钟。
 async function scheduleCheck(s){
-  const dates=[s.plan].filter(Boolean).flatMap(p=>(p.jobs||[]).filter(waiting)
+  const dates=[s.plan,s.quickPlan].filter(Boolean).flatMap(p=>(p.jobs||[]).filter(waiting)
     .map(j=>j.deadline||p.startAt+240000));
   if(dates.length)await chrome.alarms.create('check',{when:Math.max(Date.now()+100,Math.min(...dates))});
   else await chrome.alarms.clear('check');
@@ -169,8 +169,7 @@ async function fire(s){
   if(!p.officialPreflightPassed)return blockPlan(s,p,'开抢前未完成官网预约预检');
   await startPlan(s,'alarm');
 }
-async function startPlan(s,trigger){
-  const p=s.plan;
+async function startPlan(s,trigger,p=s.plan){
   audit('serial_start',{runDay:p.runDay,count:p.jobs.filter(queued).length,scheduledAt:p.startAt,
     lateMs:Date.now()-p.startAt,trigger});
   await nextSlot(s,p);
@@ -251,21 +250,27 @@ async function preflight(s){
   audit('preflight_passed',{runDay:p.runDay,bookingDay:p.day,slots:p.jobs.map(j=>j.slot)});
   return {ok:true};
 }
-// 手动重跑沿用原计划的预约日，日期可用性检查独立于定时闹钟。
-async function runNow(s){
-  const p=s.plan;
-  if(!p?.jobs?.length)throw Error('请先保存预约设置');
-  if(p.jobs.some(waiting))throw Error('已有时段正在预约，请等本轮结束');
-  const dateError=Seat.runNowDateError(p.day);
-  if(dateError)throw Error(dateError);
-  p.selectionUrl??=Seat.url(p.day);
-  audit('run_now_requested',{runDay:p.runDay,bookingDay:p.day});
-  p.jobs=p.jobs.map(j=>({slot:j.slot,sourceSlots:j.sourceSlots?.length?j.sourceSlots:[j.slot],
-    timeCells:j.timeCells??Seat.timeCells(j.slot),token:crypto.randomUUID(),status:'queued',
-    message:'等待进入官网选座页'}));
-  p.cancelled=false;p.done=false;p.blocked=false;
-  delete p.blockedAt;delete p.blockReason;
-  await startPlan(s,'run-now');
+// 单独保存即时任务，定时闹钟仍然只读取 s.plan。
+function displayedPlan(s){
+  const {plan,quickPlan}=s;
+  if(!quickPlan||plan?.jobs?.some(waiting))return plan;
+  if(quickPlan.jobs.some(waiting))return quickPlan;
+  if(plan&&!plan.cancelled&&!plan.done&&!plan.blocked&&plan.jobs?.some(queued))return plan;
+  return plan?.startAt>quickPlan.startAt?plan:quickPlan;
+}
+function planForTab(s,id){
+  return id&&s.quickPlan?.jobs.some(j=>j.tabId===id)?s.quickPlan:s.plan;
+}
+async function runNow(s,slots){
+  if([s.plan,s.quickPlan].some(p=>p?.jobs?.some(waiting)))throw Error('已有时段正在预约，请等本轮结束');
+  const startAt=Date.now(),day=Seat.reservationDay(startAt);
+  await Seat.loadConfig();
+  const jobs=Seat.validateBookingJobs(Seat.normalizeSlots(slots));
+  const p=s.quickPlan={runDay:Seat.day(startAt),day,startAt,selectionUrl:Seat.url(day),
+    originalSlots:slots,jobs:jobs.map(item=>({...item,timeCells:Seat.timeCells(item.slot),
+      token:crypto.randomUUID(),status:'queued',message:'等待进入官网选座页'}))};
+  audit('run_now_requested',{runDay:p.runDay,bookingDay:day});
+  await startPlan(s,'run-now',p);
   return {ok:true};
 }
 // 启动自检：service worker 被回收后重新拉起时，恢复提醒闹钟并接续当天的计划。
@@ -308,10 +313,12 @@ async function handle(message,sender){
   // 大部分操作只允许扩展面板发起，避免任意网页伪造消息改动计划或清理标记。
   const fromPopup=sender.url===chrome.runtime.getURL('popup.html');
   if(['state','arm','run-now','retry','cancel','daily','manual','scan','attach','clear-local'].includes(message.type)&&!fromPopup)throw Error('此操作仅允许从扩展面板发起');
-  const s=await state(),p=s.plan;
+  const s=await state();
+  const p=sender.tab&&!fromPopup?planForTab(s,sender.tab.id):
+    ['retry','cancel'].includes(message.type)?displayedPlan(s):s.plan;
   switch(message.type){
-    case 'state':return s;
-    case 'run-now':return runNow(s);
+    case 'state':return {...s,plan:displayedPlan(s)};
+    case 'run-now':return runNow(s,message.slots);
     // 按原日期和时段再走一次官网提交。
     case 'retry':{
       const j=p?.jobs?.[message.index];
@@ -425,7 +432,9 @@ async function handle(message,sender){
         if(['queued','prepared','retry_queued','navigating'].includes(j.status)){j.status='cancelled';j.message='已取消，未提交';}
         if(j.tabId)await chrome.tabs.sendMessage(j.tabId,{type:'cancel-page'}).catch(()=>{});
       }
-      await save(s);audit('cancel_requested',{runDay:p.runDay});await chrome.alarms.clear('fire');await chrome.alarms.clear('preflight');return;
+      await save(s);audit('cancel_requested',{runDay:p.runDay});
+      if(p===s.quickPlan)return;
+      await chrome.alarms.clear('fire');await chrome.alarms.clear('preflight');return;
     }
     // 手动帮选：打开当天的选座页并登记为手动标签页，页面就绪后注入手动模式脚本。
     case 'manual':{
@@ -620,7 +629,7 @@ chrome.alarms.onAlarm.addListener(alarm=>enqueue(async()=>{
   }else if(alarm.name==='fire')await fire(s);
   else if(alarm.name==='preflight')await preflight(s);
   else if(alarm.name==='check'){
-    for(const p of [s.plan].filter(Boolean)){
+    for(const p of [s.plan,s.quickPlan].filter(Boolean)){
       const j=p.jobs?.find(waiting);
       if(j&&Date.now()>=(j.deadline||p.startAt+SLOT_TIMEOUT)){
         // 单时段整体超时：只有正式请求证据才待核实；验证码本身不算提交证据。
@@ -638,7 +647,7 @@ chrome.alarms.onAlarm.addListener(alarm=>enqueue(async()=>{
 }));
 // 标签页被用户关闭：清掉手动标签页记录，并把该时段按“有无提交证据”正常收尾。
 chrome.tabs.onRemoved.addListener(id=>enqueue(async()=>{
-  const s=await state(),p=s.plan;
+  const s=await state(),p=planForTab(s,id);
   s.manualTabs=(s.manualTabs||[]).filter(tabId=>tabId!==id);
   const j=p?.jobs.find(x=>x.tabId===id);
   if(j&&!['success','failed','unknown','cancelled'].includes(j.status)){
